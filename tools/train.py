@@ -5,7 +5,9 @@ Usage:
     python train.py --data data --epochs 80
 
 Steps:
-  1. Cut each recording into 1024-sample windows (75 % overlap) -> 48 features each.
+  1. Trim the first/last --trim seconds of each recording (you were starting or
+     stopping things then), cut the rest into 1024-sample windows (75 % overlap)
+     -> 48 features each.
   2. Split by TIME (first 70 % train, next 15 % val, last 15 % test of every
      recording). A random split would put overlapping windows into both train
      and test and report a fake, too-good accuracy.
@@ -20,13 +22,13 @@ from pathlib import Path
 import numpy as np
 import tensorflow as tf
 
-from features import FEAT_DIM, N, compute_features, sliding_windows
+from features import FEAT_DIM, FS, N, compute_features, sliding_windows
 
 HOP = N // 4
 SPLITS = (0.70, 0.85)          # train | val | test boundaries in time
 
 
-def load_dataset(data_dir: Path):
+def load_dataset(data_dir: Path, trim_s: float = 0.0):
     files = sorted(data_dir.glob("*.npz"))
     if not files:
         raise SystemExit(f"No .npz files in {data_dir}. Record data with logger.py first.")
@@ -37,7 +39,10 @@ def load_dataset(data_dir: Path):
         d = np.load(f)
         samples, breaks, lsb = d["samples"], list(d["breaks"]) + [len(d["samples"])], float(d["lsb_per_g"])
         y = classes.index(str(d["label"]))
+        t = int(trim_s * FS)
         for start, end in zip(breaks[:-1], breaks[1:]):           # each continuous segment
+            if end - start > 2 * t + N:                           # cut start/stop moments (impure labels)
+                start, end = start + t, end - t
             seg = samples[start:end]
             a, b = int(len(seg) * SPLITS[0]), int(len(seg) * SPLITS[1])
             for name, piece in (("train", seg[:a]), ("val", seg[a:b]), ("test", seg[b:])):
@@ -137,12 +142,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data")
     ap.add_argument("--epochs", type=int, default=80)
+    ap.add_argument("--trim", type=float, default=2.0,
+                    help="seconds cut from the start and end of every recording (default 2)")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent.parent / "firmware" / "main" / "model_data.cc"))
     args = ap.parse_args()
 
     tf.keras.utils.set_random_seed(42)
     print("Loading recordings:")
-    ds, classes = load_dataset(Path(args.data))
+    ds, classes = load_dataset(Path(args.data), args.trim)
+    print(f"Trimmed {args.trim:g} s from the start and end of every recording")
     (xtr, ytr), (xva, yva), (xte, yte) = ds["train"], ds["val"], ds["test"]
     print(f"Classes: {classes}   windows: train {len(xtr)}, val {len(xva)}, test {len(xte)}")
     if len(classes) < 2:
