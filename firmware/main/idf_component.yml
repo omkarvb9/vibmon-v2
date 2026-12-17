@@ -1,0 +1,5 @@
+# Libraries fetched automatically by the ESP-IDF Component Manager on first build.
+dependencies:
+  idf: ">=5.3"
+  espressif/esp-dsp: "^1.4.0"           # optimised FFT for ESP32
+  espressif/esp-tflite-micro: "^1.4.0"  # TensorFlow Lite Micro (+ ESP-NN kernels)

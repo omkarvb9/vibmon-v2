@@ -1,0 +1,25 @@
+menu "Vibration Monitor v2"
+
+    choice VM_MODE
+        prompt "Operating mode"
+        default VM_MODE_STREAM
+        config VM_MODE_STREAM
+            bool "Stream raw data + features to PC (data collection)"
+        config VM_MODE_INFER
+            bool "On-device inference (TinyML)"
+    endchoice
+
+    config VM_I2C_SDA
+        int "I2C SDA GPIO (ESP32 DevKit: 21, Huzzah32: 23)"
+        default 21
+    config VM_I2C_SCL
+        int "I2C SCL GPIO (ESP32 DevKit: 22, Huzzah32: 22)"
+        default 22
+    config VM_I2C_FREQ_HZ
+        int "I2C clock (Hz)"
+        default 400000
+    config VM_STREAM_BAUD
+        int "UART baud rate in stream mode"
+        default 921600
+
+endmenu

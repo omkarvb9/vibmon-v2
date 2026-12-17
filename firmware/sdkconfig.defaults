@@ -1,0 +1,6 @@
+# Applied the first time you build (or after deleting sdkconfig).
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+# -O2: optimise for speed instead of size (FFT + inference run faster)
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+# 1 ms FreeRTOS tick -> finer timing for vTaskDelayUntil()
+CONFIG_FREERTOS_HZ=1000
