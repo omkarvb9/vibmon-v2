@@ -7,3 +7,4 @@ tools/artifacts/
 tools/data/
 __pycache__/
 .venv/
+.vscode/
