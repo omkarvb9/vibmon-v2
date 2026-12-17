@@ -50,6 +50,8 @@ def main():
         for s, f in enumerate(files):
             d = np.load(f)
             t, rms = rms_timeline(d["samples"], float(d["lsb_per_g"]))
+            end = len(d["samples"]) / FS
+            ax.axvspan(max(end - 2, 0), end, color="0.85", zorder=0)   # trimmed end of this recording
             med = np.median(rms)
             quiet = np.flatnonzero(rms < 0.3 * med)
             where = (", at " + ", ".join(f"{t[i]:.0f}s" for i in quiet[:8]) + (" ..." if len(quiet) > 8 else "")) if len(quiet) else ""
@@ -61,9 +63,7 @@ def main():
         ax.legend(fontsize=7, loc="upper right")
     axs[-1, 0].set_xlabel("Time in recording [s]  (grey: the 2 s trimmed by train.py)")
     for ax in axs[:, 0]:
-        xmax = ax.get_xlim()[1]
-        ax.axvspan(0, 2, color="0.85", zorder=0)
-        ax.axvspan(max(xmax - 2, 0), xmax, color="0.85", zorder=0)
+        ax.axvspan(0, 2, color="0.85", zorder=0)                       # trimmed start
 
     out = Path("artifacts")
     out.mkdir(exist_ok=True)

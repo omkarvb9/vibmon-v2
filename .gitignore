@@ -8,3 +8,4 @@ tools/data/
 __pycache__/
 .venv/
 .vscode/
+tools/data_rejected/
