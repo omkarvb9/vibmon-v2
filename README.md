@@ -13,41 +13,68 @@ Successor to my B.Eng. thesis system (ESP32 + Streamlit, where all analysis ran 
 - [x] On-device FFT feature extraction, verified against a NumPy reference on every frame
 - [x] Binary, CRC-protected data logging to the PC
 - [x] Int8 model trained, quantised and running on the ESP32
+- [x] Leave-one-session-out cross-validation
+- [x] Data-quality check (RMS timeline) and cleaned dataset
 - [x] Proof-of-concept dataset: phone vibration motor (idle / vibrate / handheld)
 - [ ] Logarithmically spaced frequency bands
-- [ ] Evaluation on a completely unseen recording session
 - [ ] Real machine dataset (motor imbalance / looseness)
 
 ## Results (proof of concept: phone vibration motor)
 
+**Accuracy on unseen recording sessions (leave-one-session-out, 3 folds, int8): 98.6 % +- 0.8 %**
+
+Each fold trains on two recording sessions and tests on the third, which the model has never seen
+(about 635 test windows per fold). This is stricter than splitting inside each recording.
+
 | Metric | Value |
 |---|---|
+| Accuracy, unseen sessions (int8 / float32) | 98.6 % +- 0.8 % / 98.6 % +- 0.7 % |
+| Recall per class (int8) | handheld 98.4 %, idle 98.4 %, vibrate 98.9 % |
 | Sample rate (measured) | 1000.0–1000.5 Hz, 0 FIFO overflows, 0 I2C errors |
 | Sensor noise floor at rest (RMS) | 0.003 / 0.003 / 0.005 g (x / y / z) |
 | Feature extraction (1024 samples, 3 axes) | 1.5 ms |
 | Inference (int8 MLP, 2,147 parameters) | 0.47 ms |
 | Total processing per 1.024 s window | ~2 ms (≈0.2 % of one core) |
 | Model size in flash / tensor arena in RAM | 5,976 bytes / 1,324 bytes |
-| Test accuracy float32 / int8 | 96.8 % / 97.2 % (283 windows) |
 | C vs. Python feature difference | < 1e-5 (max, across all recordings) |
 
-Int8 quantisation made the model 4x smaller with no measurable accuracy loss
-(the 0.4 % difference is a single test window).
+Int8 quantisation made the model 4x smaller with no measurable accuracy loss.
 
-Confusion matrix (int8 test set, rows = true class):
+Confusion matrix (int8, summed over all three folds, rows = true class):
 
 ```
             handheld   idle   vibrate
-handheld        88       1        6
-idle             1      93        0
-vibrate          1       0       93
+handheld       627       9        1
+idle            10     622        0
+vibrate          6       1      630
 ```
 
-The phone motor's ~200 Hz peak makes `vibrate` easy to detect. `handheld` is the hard class: its
-signature (hand tremor) lies entirely below ~30 Hz. Most of its errors were predicted as `vibrate`,
-probably from the moments when the phone was being picked up or put down at the end of a
-recording. `train.py` now trims the start and end of each recording (`--trim`) to remove these
-impure labels.
+The remaining errors are mostly `idle` vs. `handheld`. Their difference (hand tremor) lies entirely
+below ~30 Hz, which the current features squeeze into a single 31.25 Hz band per axis.
+
+## Data quality: the model was right, the label was wrong
+
+The first cross-validation run gave **95.9 % +- 2.8 %**, with one fold at only 92.1 % and
+`vibrate` as the *weakest* class (recall 91.8 %), although it is by far the easiest to detect.
+An RMS timeline of every recording (`tools/inspect_rms.py`) showed why:
+
+![RMS timeline with vibration dropout](images/rms_timeline_dropout.png)
+
+In one `vibrate` recording the phone stopped vibrating for about 12 s (blue line, bottom panel).
+Those ~50 windows were labelled `vibrate` but contained no vibration, and the model classified them
+as `idle` or `handheld`, which was correct. The earlier split (testing only on the last 15 % of
+each recording) could not reveal this, because the gap fell into the training part.
+
+After moving that recording to `tools/data_rejected/` and re-recording the session:
+
+| | Before | After |
+|---|---|---|
+| Accuracy, unseen sessions (int8) | 95.9 % +- 2.8 % | 98.6 % +- 0.8 % |
+| Worst fold | 92.1 % | 97.6 % |
+| `vibrate` recall | 91.8 % | 98.9 % |
+
+Other cleaning steps: `train.py` trims 2 s at the start and end of every recording, where the phone
+is still being picked up or put down.
 
 ## What the data looks like
 
@@ -82,8 +109,9 @@ Design decisions:
 - **Robust acquisition.** A failed I2C read can leave the FIFO misaligned by a few bytes, which
   silently turns all following samples into noise. The driver resynchronises the FIFO after any
   error and flags the gap, so broken data never reaches training.
-- **Time-based train/val/test split** inside each recording, so overlapping windows never end up
-  in both training and test data.
+- **Honest evaluation.** The deployment model uses a time-based split inside each recording
+  (overlapping windows never land in both training and test data); the reported accuracy comes from
+  leave-one-session-out cross-validation on completely unseen recordings.
 
 ## Repository layout
 
@@ -99,7 +127,9 @@ tools/
   features.py                  reference feature pipeline (NumPy)
   logger.py                    record labelled data, live C/Python parity check
   plot_spectra.py              average spectrum per class
-  train.py                     train, int8-quantise, export the model to the firmware
+  inspect_rms.py               data-quality check: vibration strength over time per recording
+  train.py                     train, int8-quantise, export the model to the firmware;
+                               --cv for leave-one-session-out cross-validation
 images/                        figures used in this README
 ```
 
@@ -120,6 +150,8 @@ python -m venv .venv && .venv\Scripts\activate     # Linux/macOS: source .venv/b
 pip install -r requirements.txt matplotlib
 python logger.py --port COM4 --label idle --seconds 60     # firmware in stream mode
 python plot_spectra.py
+python inspect_rms.py                                     # check every recording before training
+python train.py --cv                                      # honest accuracy on unseen sessions
 python train.py                                           # writes firmware/main/model_data.cc
 ```
 
@@ -128,8 +160,8 @@ Wiring (ESP32 DevKit): GY-521 VCC to 3V3, GND to GND, SDA to GPIO 21, SCL to GPI
 ## Limitations and next steps
 
 - **Proof-of-concept data.** A phone motor is an easy target; real machine faults are subtler.
-- **Same-session test data.** Test windows come from the end of the same recordings used for
-  training. Holding out a whole session would be a more honest measure of generalisation.
+- **Small dataset.** Three one-minute sessions per class, all recorded on the same evening with
+  the same phone and mounting.
 - **Linear frequency bands.** 16 equal bands of 31.25 Hz put everything below 31 Hz into one
   number per axis, which limits low-frequency classes like `handheld`. Log-spaced bands are next.
 - **Sensor bandwidth.** The MPU6050 accelerometer is limited to 260 Hz: suitable for imbalance,
