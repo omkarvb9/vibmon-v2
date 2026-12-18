@@ -4,6 +4,7 @@ Usage:
     python train.py              # train the deployment model, write firmware/main/model_data.cc
     python train.py --cv         # evaluate only: leave-one-session-out cross-validation
     python train.py --trim 0     # keep the first/last seconds of every recording
+    python train.py --cv --bands linear --repeats 3   # compare band layouts on the same data
 
 Deployment mode (default):
   1. Trim the first/last --trim seconds of each recording (you were starting or
@@ -25,13 +26,15 @@ Cross-validation mode (--cv):
 """
 import argparse
 import json
+import os
 from collections import defaultdict
 from pathlib import Path
 
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")   # hide TensorFlow's C++ info/warning spam
 import numpy as np
 import tensorflow as tf
 
-from features import FEAT_DIM, FS, N, compute_features, sliding_windows
+from features import BAND_EDGES, DEFAULT_BANDS, FEAT_DIM, FS, N, compute_features, sliding_windows
 
 HOP = N // 4
 SPLITS = (0.70, 0.85)          # deployment mode: train | val | test boundaries in time
@@ -64,7 +67,7 @@ def load_recordings(data_dir: Path, trim_s: float):
     return recs, classes
 
 
-def split_features(rec, bounds):
+def split_features(rec, bounds, bands):
     """Cut every segment of a recording at the given time fractions -> features per part."""
     parts = [[] for _ in range(len(bounds) + 1)]
     for seg in rec["segs"]:
@@ -72,7 +75,7 @@ def split_features(rec, bounds):
         for i in range(len(cuts) - 1):
             w = sliding_windows(seg[cuts[i]:cuts[i + 1]], HOP)      # windows never cross a cut
             if len(w):
-                parts[i].append(compute_features(w, rec["lsb"]).astype(np.float32))
+                parts[i].append(compute_features(w, rec["lsb"], bands).astype(np.float32))
     return [np.concatenate(p) if p else np.empty((0, FEAT_DIM), np.float32) for p in parts]
 
 
@@ -188,7 +191,7 @@ const char *const g_class_names[] = {{{names}}};
 def run_deploy(recs, classes, args, art: Path):
     tr, va, te = [], [], []
     for r in recs:
-        a, b, c = split_features(r, SPLITS)
+        a, b, c = split_features(r, SPLITS, args.bands)
         tr.append((a, r["y"])); va.append((b, r["y"])); te.append((c, r["y"]))
     (xtr, ytr), (xva, yva), (xte, yte) = stack(tr), stack(va), stack(te)
     print(f"Windows: train {len(xtr)}, val {len(xva)}, test {len(xte)}")
@@ -207,7 +210,7 @@ def run_deploy(recs, classes, args, art: Path):
 
     (art / "model_int8.tflite").write_bytes(tfl)
     (art / "metrics.json").write_text(json.dumps(
-        {"mode": "deploy", "trim_s": args.trim, "classes": classes, "float_acc": acc_f, "int8_acc": acc_q,
+        {"mode": "deploy", "bands": args.bands, "trim_s": args.trim, "classes": classes, "float_acc": acc_f, "int8_acc": acc_q,
          "model_bytes": len(tfl), "windows": {"train": len(xtr), "val": len(xva), "test": len(xte)}}, indent=2))
     write_c_model(Path(args.out), tfl, mean, std, classes)
     print(f"Wrote {args.out}\nNext: idf.py menuconfig -> Operating mode -> On-device inference, then build & flash.")
@@ -224,44 +227,49 @@ def run_cv(recs, classes, args, art: Path):
         print(f"Note: classes have different numbers of recordings {dict(per_class)}; "
               f"using {n_folds} folds, extra recordings are always in training.")
 
-    feats = {id(r): split_features(r, (CV_VAL,)) for r in recs}   # [first 85 %, last 15 %] per recording
-    full = {id(r): np.concatenate(feats[id(r)]) for r in recs}    # the whole recording, for testing
+    feats = {id(r): split_features(r, (CV_VAL,), args.bands) for r in recs}  # [first 85 %, last 15 %]
+    full = {id(r): np.concatenate(feats[id(r)]) for r in recs}            # whole recording, for testing
     n = len(classes)
     sum_f, sum_q, folds = np.zeros((n, n), int), np.zeros((n, n), int), []
 
-    for k in range(n_folds):
-        tf.keras.utils.set_random_seed(42 + k)
-        test = [r for r in recs if r["session"] == k]
-        train = [r for r in recs if r["session"] != k]
-        xtr, ytr = stack([(feats[id(r)][0], r["y"]) for r in train])
-        xva, yva = stack([(feats[id(r)][1], r["y"]) for r in train])
-        xte, yte = stack([(full[id(r)], r["y"]) for r in test])
+    for rep in range(args.repeats):
+        for k in range(n_folds):
+            tf.keras.utils.set_random_seed(42 + 100 * rep + k)
+            test = [r for r in recs if r["session"] == k]
+            train = [r for r in recs if r["session"] != k]
+            xtr, ytr = stack([(feats[id(r)][0], r["y"]) for r in train])
+            xva, yva = stack([(feats[id(r)][1], r["y"]) for r in train])
+            xte, yte = stack([(full[id(r)], r["y"]) for r in test])
 
-        model, mean, std, norm = train_model(xtr, ytr, xva, yva, n, args.epochs, verbose=False)
-        pred_f = np.argmax(model.predict(norm(xte), verbose=0), axis=1)
-        pred_q = predict_tflite(to_int8_tflite(model, norm(xtr), art), norm(xte))
-        acc_f, acc_q = float(np.mean(pred_f == yte)), float(np.mean(pred_q == yte))
-        sum_f += confusion_matrix(yte, pred_f, n)
-        sum_q += confusion_matrix(yte, pred_q, n)
-        folds.append({"held_out_session": k + 1, "test_files": [r["name"] for r in test],
-                      "test_windows": int(len(yte)), "float_acc": acc_f, "int8_acc": acc_q})
-        print(f"Fold {k + 1}/{n_folds}: test on session {k + 1} ({len(yte)} windows, never seen in training)"
-              f"  float {acc_f:.1%}  int8 {acc_q:.1%}")
+            model, mean, std, norm = train_model(xtr, ytr, xva, yva, n, args.epochs, verbose=False)
+            pred_f = np.argmax(model.predict(norm(xte), verbose=0), axis=1)
+            pred_q = predict_tflite(to_int8_tflite(model, norm(xtr), art), norm(xte))
+            acc_f, acc_q = float(np.mean(pred_f == yte)), float(np.mean(pred_q == yte))
+            sum_f += confusion_matrix(yte, pred_f, n)
+            sum_q += confusion_matrix(yte, pred_q, n)
+            folds.append({"repeat": rep + 1, "held_out_session": k + 1, "test_files": [r["name"] for r in test],
+                          "test_windows": int(len(yte)), "float_acc": acc_f, "int8_acc": acc_q})
+            tag = f"Repeat {rep + 1}/{args.repeats}, fold" if args.repeats > 1 else "Fold"
+            print(f"{tag} {k + 1}/{n_folds}: test on session {k + 1} ({len(yte)} windows, never seen in training)"
+                  f"  float {acc_f:.1%}  int8 {acc_q:.1%}")
 
     af = np.array([f["float_acc"] for f in folds])
     aq = np.array([f["int8_acc"] for f in folds])
-    print(f"\nLeave-one-session-out accuracy over {n_folds} folds:")
+    runs = f"{n_folds} folds" + (f" x {args.repeats} repeats" if args.repeats > 1 else "")
+    print(f"\nLeave-one-session-out accuracy, {args.bands} bands, over {runs}:")
     print(f"  float32: {af.mean():.1%} +- {af.std():.1%}   (min {af.min():.1%}, max {af.max():.1%})")
     print(f"  int8:    {aq.mean():.1%} +- {aq.std():.1%}   (min {aq.min():.1%}, max {aq.max():.1%})")
-    print("\nInt8 confusion matrix, summed over all folds:")
+    print("\nInt8 confusion matrix, summed over all runs:")
     print_confusion(sum_q, classes)
 
-    (art / "cv_metrics.json").write_text(json.dumps(
-        {"mode": "leave-one-session-out", "trim_s": args.trim, "classes": classes, "folds": folds,
+    out = art / f"cv_metrics_{args.bands}.json"
+    out.write_text(json.dumps(
+        {"mode": "leave-one-session-out", "bands": args.bands, "repeats": args.repeats, "trim_s": args.trim,
+         "classes": classes, "folds": folds,
          "float_acc_mean": af.mean(), "float_acc_std": af.std(),
          "int8_acc_mean": aq.mean(), "int8_acc_std": aq.std(),
          "confusion_int8_summed": sum_q.tolist(), "confusion_float_summed": sum_f.tolist()}, indent=2))
-    print(f"\nSaved {art / 'cv_metrics.json'}  (evaluation only: firmware model unchanged)")
+    print(f"\nSaved {out}  (evaluation only: firmware model unchanged)")
 
 
 def main():
@@ -272,15 +280,22 @@ def main():
                     help="seconds cut from the start and end of every recording (default 2)")
     ap.add_argument("--cv", action="store_true",
                     help="leave-one-session-out cross-validation (evaluation only, writes no firmware)")
+    ap.add_argument("--bands", choices=sorted(BAND_EDGES), default=DEFAULT_BANDS,
+                    help=f"frequency band layout (default {DEFAULT_BANDS}, the one the firmware uses)")
+    ap.add_argument("--repeats", type=int, default=1,
+                    help="cv mode: repeat all folds with different random seeds and average")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent.parent / "firmware" / "main" / "model_data.cc"))
     args = ap.parse_args()
+    if not args.cv and args.bands != DEFAULT_BANDS:
+        raise SystemExit(f"The firmware computes '{DEFAULT_BANDS}' bands; a deployment model must use them too. "
+                         f"Use --bands {args.bands} only together with --cv.")
 
     tf.keras.utils.set_random_seed(42)
     print("Loading recordings:")
     recs, classes = load_recordings(Path(args.data), args.trim)
     for r in recs:
         print(f"  {r['name']:40s} {r['seconds']:6.0f} s  -> class '{r['label']}', session {r['session'] + 1}")
-    print(f"Classes: {classes}   (trimmed {args.trim:g} s at the start and end of every recording)")
+    print(f"Classes: {classes}   bands: {args.bands}   (trimmed {args.trim:g} s at the start and end of every recording)")
     if len(classes) < 2:
         raise SystemExit("Need at least two classes (e.g. healthy + imbalance).")
 

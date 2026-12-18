@@ -27,12 +27,16 @@ FLAG_FEATURES, FLAG_DISCONT = 0x01, 0x02
 
 
 def frames(ser, stats):
-    """Generator: yields decoded, CRC-checked frames from the serial port."""
+    """Generator: yields decoded, CRC-checked frames from the serial port.
+    Yields None whenever a read returns nothing, so the caller can check its timers
+    even if the device sends no frames at all."""
     buf = bytearray()
     while True:
         chunk = ser.read(8192)
-        if chunk:
-            buf += chunk
+        if not chunk:
+            yield None
+            continue
+        buf += chunk
         while True:
             i = buf.find(MAGIC)
             if i < 0:                       # keep last byte: magic may be split across reads
@@ -79,9 +83,19 @@ def main():
     with serial.Serial(args.port, args.baud, timeout=0.2) as ser:
         ser.reset_input_buffer()
         print(f"Recording '{args.label}' for {args.seconds:.0f} s ... (Ctrl+C to stop early)")
-        t_end = time.time() + args.seconds
+        t_start = time.time()
+        t_end = t_start + args.seconds
         try:
-            for seq, flags, lsb, samples, feats in frames(ser, stats):
+            for frame in frames(ser, stats):
+                if frame is None:                       # nothing received in the last read
+                    if not chunks and time.time() - t_start > 5:
+                        print("No frames after 5 s. Is the firmware in STREAM mode, flashed, and is no "
+                              "monitor or other program using the port?")
+                        break
+                    if time.time() >= t_end:
+                        break
+                    continue
+                seq, flags, lsb, samples, feats = frame
                 lsb_g = lsb
                 gap = last_seq is not None and seq != last_seq + 1
                 if last_seq is None or gap or flags & FLAG_DISCONT:

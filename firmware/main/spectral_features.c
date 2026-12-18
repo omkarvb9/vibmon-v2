@@ -2,7 +2,11 @@
 //
 // Pipeline per window, per axis:
 //   counts -> g -> remove mean (gravity) -> Hann window -> FFT -> |X[k]|^2
-//   -> sum into 16 bands of 32 bins -> log10
+//   -> sum into 16 log-spaced bands (1..500 Hz) -> log10
+//
+// Why log-spaced bands? Equal 31.25 Hz bands put everything below 31 Hz (hand
+// tremor, slow machines) into ONE number per axis. Log spacing gives the low
+// frequencies 9 bands while the wide high bands still catch the ~200 Hz motor.
 //
 // Optimisation: "two real FFTs for the price of one complex FFT".
 // The FFT is a complex transform but our signals are real, so half its work is
@@ -18,9 +22,14 @@
 #include <stddef.h>
 #include "dsps_fft2r.h"
 
-#define HALF          (FEAT_N / 2)
-#define BINS_PER_BAND (HALF / FEAT_BANDS)   // 32 bins = 31.25 Hz per band
 #define LOG_EPS       1e-6f
+
+// Band b covers FFT bins [k_edges[b], k_edges[b+1]); bin k = k * 1000/1024 Hz.
+// round(geomspace(1, 512, 17)), forced to grow by >= 1 bin. Bin 0 (DC) is excluded.
+// MUST match BAND_EDGES["log"] in tools/features.py (logger.py checks this live).
+static const uint16_t k_edges[FEAT_BANDS + 1] = {
+    1, 2, 3, 4, 5, 7, 10, 15, 23, 33, 49, 73, 108, 159, 235, 347, 512
+};
 
 static float s_win[FEAT_N];
 static float s_buf[2 * FEAT_N] __attribute__((aligned(16)));   // interleaved re,im
@@ -78,8 +87,8 @@ void features_compute(const int16_t *xyz, float lsb_per_g, float *out, float *rm
     fft();
     for (int b = 0; b < FEAT_BANDS; b++) {
         float ex = 0.0f, ey = 0.0f;
-        for (int i = b * BINS_PER_BAND; i < (b + 1) * BINS_PER_BAND; i++) {
-            const int j = (FEAT_N - i) & (FEAT_N - 1);       // N-k, with k=0 -> 0
+        for (int i = k_edges[b]; i < k_edges[b + 1]; i++) {
+            const int j = FEAT_N - i;                         // mirror bin N-k (i >= 1)
             const float zr = s_buf[2 * i], zi = s_buf[2 * i + 1];
             const float wr = s_buf[2 * j], wi = s_buf[2 * j + 1];
             const float xr = zr + wr, xi = zi - wi;            // 2*X[k]
@@ -96,7 +105,7 @@ void features_compute(const int16_t *xyz, float lsb_per_g, float *out, float *rm
     fft();
     for (int b = 0; b < FEAT_BANDS; b++) {
         float ez = 0.0f;
-        for (int i = b * BINS_PER_BAND; i < (b + 1) * BINS_PER_BAND; i++) {
+        for (int i = k_edges[b]; i < k_edges[b + 1]; i++) {
             const float zr = s_buf[2 * i], zi = s_buf[2 * i + 1];
             ez += zr * zr + zi * zi;
         }

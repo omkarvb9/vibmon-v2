@@ -9,7 +9,7 @@ extern "C" {
 
 #define FEAT_N       1024                       // samples per window (1.024 s at 1 kHz)
 #define FEAT_AXES    3
-#define FEAT_BANDS   16                         // 16 bands x 31.25 Hz = 0..500 Hz
+#define FEAT_BANDS   16                         // 16 log-spaced bands, 1..500 Hz
 #define FEAT_DIM     (FEAT_AXES * FEAT_BANDS)   // 48 features per window
 
 // Call once at start-up. Returns 0 on success.
